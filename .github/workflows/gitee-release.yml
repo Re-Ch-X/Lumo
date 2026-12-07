@@ -1,0 +1,126 @@
+name: 同步发行版到 Gitee
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已发布的 GitHub 标签
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-release-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 补齐发行版与附件并核对下载
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from urllib.parse import quote
+
+          import requests
+
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          releases = "https://gitee.com/api/v5/repos/kogic/Lumo/releases"
+          auth = {"access_token": os.environ["GITEE_TOKEN"]}
+          if not auth["access_token"]:
+              raise SystemExit("缺少 GITEE_TOKEN")
+
+          def tag_commit(remote):
+              ref = f"refs/tags/{tag}"
+              output = subprocess.check_output(
+                  ["git", "ls-remote", "--exit-code", remote, ref, ref + "^{}"], text=True
+              )
+              refs = dict(line.split()[::-1] for line in output.splitlines())
+              return refs.get(ref + "^{}", refs[ref])
+
+          def gh_api(path, *options):
+              return json.loads(subprocess.check_output(["gh", "api", path, *options]))
+
+          def get_json(url, **params):
+              response = requests.get(url, params=params, timeout=30)
+              response.raise_for_status()
+              return response.json()
+
+          def create(url, **kwargs):
+              response = requests.post(url, allow_redirects=False, timeout=(15, 300), **kwargs)
+              if response.status_code != 201:
+                  raise SystemExit(f"Gitee 写入失败，HTTP {response.status_code}")
+              return response.json()
+
+          def download(url, output=None):
+              digest = hashlib.sha256()
+              size = 0
+              with requests.get(url, stream=True, timeout=60) as response:
+                  if response.status_code != 200:
+                      raise SystemExit(f"匿名下载失败，HTTP {response.status_code}")
+                  for chunk in response.iter_content(1024 * 1024):
+                      digest.update(chunk)
+                      size += len(chunk)
+                      if output is not None:
+                          output.write(chunk)
+              return size, digest.hexdigest()
+
+          subprocess.run(["git", "check-ref-format", f"refs/tags/{tag}"], check=True)
+          encoded_tag = quote(tag, safe="")
+          source = gh_api(f"repos/{repo}/releases/tags/{encoded_tag}")
+          if source["draft"] or source["tag_name"] != tag:
+              raise SystemExit("GitHub 发行版尚未发布或标签不符")
+          commit = tag_commit(f"https://github.com/{repo}.git")
+          if tag_commit("https://gitee.com/kogic/Lumo.git") != commit:
+              raise SystemExit("两端标签指向不同提交")
+
+          fields = dict(tag_name=tag, name=source["name"] or tag, body=source["body"] or "",
+                        prerelease=source["prerelease"])
+          release = get_json(f"{releases}/tags/{encoded_tag}")
+          if release is None:
+              release = create(releases, json={**fields, **auth, "target_commitish": commit})
+          if any(release.get(key) != value for key, value in fields.items()):
+              raise SystemExit("Gitee 发行信息与 GitHub 不一致，请检查已有发行版")
+
+          attachments = f"{releases}/{release['id']}/attach_files"
+          existing = {}
+          page = 1
+          while True:
+              batch = get_json(attachments, page=page, per_page=100)
+              for item in batch:
+                  if item["name"] in existing:
+                      raise SystemExit("Gitee 发行版存在重名附件")
+                  existing[item["name"]] = item
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          pages = gh_api(f"repos/{repo}/releases/{source['id']}/assets", "--paginate", "--slurp")
+          for asset in (item for page in pages for item in page):
+              name = asset["name"]
+              with tempfile.TemporaryFile() as file:
+                  size, digest = download(asset["browser_download_url"], file)
+                  if size != asset["size"] or asset.get("digest") not in (None, "sha256:" + digest):
+                      raise SystemExit(f"GitHub 附件校验失败：{name}")
+                  item = existing.get(name)
+                  if item is None:
+                      file.seek(0)
+                      item = create(attachments, data=auth, files={"file": (name, file)})
+                  if item["name"] != name or download(item["browser_download_url"]) != (size, digest):
+                      raise SystemExit(f"Gitee 附件校验失败：{name}")
+                  print(f"{name}  HTTP 200  {size} bytes  SHA-256 {digest}")
+          PY
